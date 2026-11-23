@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MARS — Mail Auto Reply Service</title>
+    <meta
+      name="description"
+      content="Open-source Go TUI and CLI for authoring, managing, and running AI-generated MARC (Mail Auto Reply Configuration) rules over IMAP/POP3 and SMTP with OpenRouter OAuth2 and SQLite state tracking."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b0d12;
+        --surface: #12151d;
+        --border: rgba(255, 255, 255, 0.08);
+        --text: #edf0f7;
+        --muted: #8b93a7;
+        --accent: #dc3c28;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+        line-height: 1.6;
+      }
+      .wrap {
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: 32px 24px 64px;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        padding-bottom: 24px;
+        border-bottom: 1px solid var(--border);
+      }
+      .logo {
+        width: 56px;
+        height: 56px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        object-fit: cover;
+      }
+      h1, h2 {
+        font-family: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+        margin: 0;
+      }
+      h1 {
+        font-size: 28px;
+        letter-spacing: -0.02em;
+      }
+      .subtitle {
+        color: var(--muted);
+        font-size: 14px;
+        margin: 4px 0 0;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 300px 1fr;
+        gap: 24px;
+        margin-top: 28px;
+      }
+      @media (max-width: 820px) {
+        .grid {
+          grid-template-columns: 1fr;
+        }
+      }
+      .panel {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        overflow: hidden;
+      }
+      .panel-title {
+        padding: 12px 16px;
+        font-size: 13px;
+        font-weight: 600;
+        border-bottom: 1px solid var(--border);
+      }
+      .file-list {
+        display: flex;
+        flex-direction: column;
+      }
+      .file-btn {
+        background: transparent;
+        border: 0;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+        color: var(--muted);
+        text-align: left;
+        padding: 10px 16px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .file-btn:hover {
+        color: var(--text);
+        background: rgba(255, 255, 255, 0.03);
+      }
+      .file-btn.active {
+        color: var(--text);
+        background: rgba(220, 60, 40, 0.14);
+      }
+      pre {
+        margin: 0;
+        padding: 18px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 12px;
+        line-height: 1.55;
+        overflow: auto;
+        max-height: 620px;
+        color: #d6ddf0;
+      }
+      .cmd {
+        margin-top: 24px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 16px 20px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 13px;
+      }
+      .cmd strong {
+        color: var(--accent);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header class="header">
+        <img class="logo" src="./assets/mars_logo.jpg" alt="MARS Red Planet logo" referrerpolicy="no-referrer" />
+        <div>
+          <h1>MARS — Mail Auto Reply Service</h1>
+          <p class="subtitle">
+            Pure Go Bubble Tea TUI &amp; Cobra CLI · OpenRouter OAuth2 PKCE · ~/.mars/mars.db SQLite · IMAP/POP3 &amp; SMTP
+          </p>
+        </div>
+      </header>
+
+      <div class="cmd">
+        <strong>$</strong> CGO_ENABLED=0 go mod tidy &amp;&amp; CGO_ENABLED=0 go run ./cmd/mars
+      </div>
+
+      <main class="grid">
+        <aside class="panel">
+          <div class="panel-title">Go Repository Files</div>
+          <nav id="file-list" class="file-list" aria-label="Go repository files"></nav>
+        </aside>
+        <section class="panel">
+          <div id="active-path" class="panel-title">README.md</div>
+          <pre id="file-content">Loading...</pre>
+        </section>
+      </main>
+    </div>
+
+    <script>
+      const files = [
+        'README.md',
+        'LICENSE',
+        'Makefile',
+        'go.mod',
+        'cmd/mars/main.go',
+        'internal/tui/app.go',
+        'internal/auth/openrouter.go',
+        'internal/openrouter/client.go',
+        'internal/openrouter/client_test.go',
+        'internal/marc/marc.go',
+        'internal/marc/marc_test.go',
+        'internal/store/sqlite.go',
+        'internal/store/cache.go',
+        'internal/store/sqlite_test.go',
+        'internal/mail/fetcher.go',
+        'internal/mail/fetcher_test.go',
+        'internal/config/config.go',
+      ];
+      const listEl = document.getElementById('file-list');
+      const pathEl = document.getElementById('active-path');
+      const contentEl = document.getElementById('file-content');
+
+      async function loadFile(filePath) {
+        pathEl.textContent = filePath;
+        for (const btn of listEl.querySelectorAll('button')) {
+          btn.classList.toggle('active', btn.dataset.path === filePath);
+        }
+        try {
+          const resp = await fetch('/' + filePath + '?raw');
+          contentEl.textContent = await resp.text();
+        } catch (err) {
+          contentEl.textContent = 'Unable to load ' + filePath;
+        }
+      }
+
+      for (const f of files) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'file-btn';
+        btn.dataset.path = f;
+        btn.textContent = f;
+        btn.addEventListener('click', () => loadFile(f));
+        listEl.appendChild(btn);
+      }
+
+      loadFile('README.md');
+    </script>
+  </body>
+</html>
