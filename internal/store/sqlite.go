@@ -88,6 +88,14 @@ CREATE TABLE IF NOT EXISTS reply_logs (
 	recipient_email TEXT NOT NULL,
 	message_uid INTEGER NOT NULL,
 	sent_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mass_email_logs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	csv_path TEXT NOT NULL,
+	recipient_email TEXT NOT NULL,
+	subject TEXT NOT NULL,
+	sent_at TEXT NOT NULL
 );`
 	_, err := s.db.Exec(schema)
 	return err
@@ -211,5 +219,17 @@ func (s *Store) CountReplies() (int, error) {
 func (s *Store) CountRepliesForMARC(marcSlug string) (int, error) {
 	var count int
 	err := s.db.QueryRow(`SELECT COUNT(1) FROM reply_logs WHERE marc_slug = ?`, marcSlug).Scan(&count)
+	return count, err
+}
+
+func (s *Store) LogMassEmail(csvPath, recipientEmail, subject string) error {
+	_, err := s.db.Exec(`INSERT INTO mass_email_logs (csv_path, recipient_email, subject, sent_at) VALUES (?, ?, ?, ?)`,
+		csvPath, recipientEmail, subject, time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
+func (s *Store) CountMassEmails() (int, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT COUNT(1) FROM mass_email_logs`).Scan(&count)
 	return count, err
 }

@@ -35,6 +35,11 @@ type GeneratedMARC struct {
 	CooldownHours      int      `json:"cooldown_hours"`
 }
 
+type GeneratedMassTemplate struct {
+	SubjectTemplate string `json:"subject_template"`
+	BodyTemplate    string `json:"body_template"`
+}
+
 type Client struct {
 	APIKey     string
 	BaseURL    string
@@ -321,6 +326,176 @@ func (c *Client) generateViaCompletions(ctx context.Context, modelID, strategyPr
 	return nil, errors.New("model did not invoke generate_marc tool")
 }
 
+const massSystemInstruction = "You convert a user's mass email prompt and available CSV columns into a reusable email subject template and body template by calling the generate_mass_email tool. Use double-brace placeholders strictly from the provided available columns list (for example {{first_name}} or {{company}}). Never invent placeholder names that are not in the available columns list. Write natural, concise plain-text email copy. Do NOT add generic closing placeholders such as [Your Name] or signature blocks unless explicitly requested."
+
+func massEmailParametersSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"subject_template": map[string]any{
+				"type":        "string",
+				"description": "Email subject line template, optionally containing {{column}} placeholders from the provided CSV columns.",
+			},
+			"body_template": map[string]any{
+				"type":        "string",
+				"description": "Plain-text email body template using {{column}} placeholders strictly from the provided CSV columns. Do not add placeholder sign-offs like [Your Name].",
+			},
+		},
+		"required": []string{"subject_template", "body_template"},
+	}
+}
+
+func formatMassPromptInput(userPrompt string, selectedColumns []string, sampleRow map[string]string) string {
+	var b strings.Builder
+	b.WriteString("Available CSV columns (use {{column_name}} placeholders only from this list):\n")
+	for _, col := range selectedColumns {
+		if sample, ok := sampleRow[col]; ok && strings.TrimSpace(sample) != "" {
+			b.WriteString(fmt.Sprintf("- {{%s}} (sample value: %q)\n", col, sample))
+		} else {
+			b.WriteString(fmt.Sprintf("- {{%s}}\n", col))
+		}
+	}
+	b.WriteString("\nCampaign prompt:\n")
+	b.WriteString(strings.TrimSpace(userPrompt))
+	return b.String()
+}
+
+func (c *Client) GenerateMassEmail(ctx context.Context, modelID, userPrompt string, selectedColumns []string, sampleRow map[string]string) (*GeneratedMassTemplate, error) {
+	if strings.TrimSpace(c.APIKey) == "" {
+		return nil, errors.New("openrouter API key is required")
+	}
+	input := formatMassPromptInput(userPrompt, selectedColumns, sampleRow)
+
+	out, respErr := c.generateMassViaResponses(ctx, modelID, input)
+	if respErr == nil {
+		return out, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	out, compErr := c.generateMassViaCompletions(ctx, modelID, input)
+	if compErr == nil {
+		return out, nil
+	}
+	return nil, fmt.Errorf("responses API failed (%v); completions fallback failed (%w)", respErr, compErr)
+}
+
+func (c *Client) generateMassViaResponses(ctx context.Context, modelID, userInput string) (*GeneratedMassTemplate, error) {
+	reqBody := map[string]any{
+		"model":        modelID,
+		"instructions": massSystemInstruction,
+		"input":        userInput,
+		"tools": []any{
+			map[string]any{
+				"type":        "function",
+				"name":        "generate_mass_email",
+				"description": "Generate a subject template and templated body using selected CSV column placeholders.",
+				"parameters":  massEmailParametersSchema(),
+			},
+		},
+		"tool_choice": map[string]any{
+			"type": "function",
+			"name": "generate_mass_email",
+		},
+	}
+
+	bodyBytes, err := c.postJSONWithRetry(ctx, c.baseURL()+"/responses", reqBody)
+	if err != nil {
+		return nil, err
+	}
+
+	var payload struct {
+		OutputText string `json:"output_text"`
+		Output     []struct {
+			Type      string `json:"type"`
+			Arguments string `json:"arguments"`
+			Content   []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal(bodyBytes, &payload); err != nil {
+		return nil, fmt.Errorf("decode responses payload: %w", err)
+	}
+	for _, item := range payload.Output {
+		if item.Type == "function_call" && strings.TrimSpace(item.Arguments) != "" {
+			if out, err := parseGeneratedMassJSON(item.Arguments); err == nil {
+				return out, nil
+			}
+		}
+	}
+	if strings.TrimSpace(payload.OutputText) != "" {
+		if out, err := parseGeneratedMassJSON(payload.OutputText); err == nil {
+			return out, nil
+		}
+	}
+	for _, item := range payload.Output {
+		for _, part := range item.Content {
+			if strings.TrimSpace(part.Text) != "" {
+				if out, err := parseGeneratedMassJSON(part.Text); err == nil {
+					return out, nil
+				}
+			}
+		}
+	}
+	return nil, errors.New("responses model did not invoke generate_mass_email tool")
+}
+
+func (c *Client) generateMassViaCompletions(ctx context.Context, modelID, userInput string) (*GeneratedMassTemplate, error) {
+	toolSchema := map[string]any{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "generate_mass_email",
+			"description": "Generate a subject template and templated body using selected CSV column placeholders.",
+			"parameters":  massEmailParametersSchema(),
+		},
+	}
+	reqBody := map[string]any{
+		"model": modelID,
+		"messages": []map[string]string{
+			{"role": "system", "content": massSystemInstruction},
+			{"role": "user", "content": userInput},
+		},
+		"tools":       []any{toolSchema},
+		"tool_choice": map[string]any{"type": "function", "function": map[string]any{"name": "generate_mass_email"}},
+	}
+	bodyBytes, err := c.postJSONWithRetry(ctx, c.baseURL()+"/chat/completions", reqBody)
+	if err != nil {
+		return nil, err
+	}
+	var completion struct {
+		Choices []struct {
+			Message struct {
+				Content   string `json:"content"`
+				ToolCalls []struct {
+					Function struct {
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(bodyBytes, &completion); err != nil {
+		return nil, fmt.Errorf("decode completions payload: %w", err)
+	}
+	if len(completion.Choices) == 0 {
+		return nil, errors.New("model returned no choices")
+	}
+	for _, tc := range completion.Choices[0].Message.ToolCalls {
+		if strings.TrimSpace(tc.Function.Arguments) != "" {
+			if out, err := parseGeneratedMassJSON(tc.Function.Arguments); err == nil {
+				return out, nil
+			}
+		}
+	}
+	if strings.TrimSpace(completion.Choices[0].Message.Content) != "" {
+		if out, err := parseGeneratedMassJSON(completion.Choices[0].Message.Content); err == nil {
+			return out, nil
+		}
+	}
+	return nil, errors.New("model did not invoke generate_mass_email tool")
+}
+
 func (c *Client) postJSONWithRetry(ctx context.Context, endpoint string, body any) ([]byte, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -519,6 +694,32 @@ func parseGeneratedMARCJSON(raw string) (*GeneratedMARC, error) {
 	}
 	if out.CooldownHours <= 0 {
 		out.CooldownHours = 168
+	}
+	return &out, nil
+}
+
+func parseGeneratedMassJSON(raw string) (*GeneratedMassTemplate, error) {
+	cleaned := strings.TrimSpace(raw)
+	if strings.HasPrefix(cleaned, "```") {
+		if idx := strings.Index(cleaned, "\n"); idx != -1 {
+			cleaned = cleaned[idx+1:]
+		}
+		cleaned = strings.TrimSuffix(strings.TrimSpace(cleaned), "```")
+		cleaned = strings.TrimSpace(cleaned)
+	}
+	if start := strings.Index(cleaned, "{"); start != -1 {
+		if end := strings.LastIndex(cleaned, "}"); end > start {
+			cleaned = cleaned[start : end+1]
+		}
+	}
+	var out GeneratedMassTemplate
+	if err := json.Unmarshal([]byte(cleaned), &out); err != nil {
+		return nil, fmt.Errorf("invalid tool arguments: %w", err)
+	}
+	out.SubjectTemplate = strings.TrimSpace(out.SubjectTemplate)
+	out.BodyTemplate = strings.TrimSpace(out.BodyTemplate)
+	if out.SubjectTemplate == "" || out.BodyTemplate == "" {
+		return nil, errors.New("incomplete mass email payload: missing subject_template or body_template")
 	}
 	return &out, nil
 }

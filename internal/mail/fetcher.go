@@ -927,8 +927,12 @@ func isSelfOrAutomatedSender(cfg config.Config, rawFrom string) bool {
 var headerSanitizer = strings.NewReplacer("\r", "", "\n", "")
 
 func sendSMTPReply(cfg config.SMTPConfig, incoming Message, rule *marc.MARC) error {
-	if strings.TrimSpace(incoming.From) == "" {
-		return errors.New("incoming message has empty From address")
+	return SendEmail(cfg, incoming.From, rule.FormatReplySubject(incoming.Subject), incoming.MessageID, rule.AutoReplyMessage)
+}
+
+func SendEmail(cfg config.SMTPConfig, rawTo, rawSubject, rawInReplyTo, body string) error {
+	if strings.TrimSpace(rawTo) == "" {
+		return errors.New("recipient email address is empty")
 	}
 	if strings.TrimSpace(cfg.Host) == "" {
 		return errors.New("SMTP host is not configured (set in Settings)")
@@ -946,20 +950,23 @@ func sendSMTPReply(cfg config.SMTPConfig, incoming Message, rule *marc.MARC) err
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
 	auth := smtp.PlainAuth("", cfg.Username, cfg.Password, cfg.Host)
-	subject := headerSanitizer.Replace(rule.FormatReplySubject(incoming.Subject))
-	to := headerSanitizer.Replace(incoming.From)
-	inReplyTo := headerSanitizer.Replace(incoming.MessageID)
+	subject := headerSanitizer.Replace(rawSubject)
+	to := headerSanitizer.Replace(rawTo)
+	inReplyTo := headerSanitizer.Replace(rawInReplyTo)
 	fromName := headerSanitizer.Replace(cfg.FromName)
 	cleanFrom := headerSanitizer.Replace(fromEmail)
 
-	rawMsg := fmt.Sprintf("From: %s <%s>\r\nTo: %s\r\nSubject: %s\r\nIn-Reply-To: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n",
-		fromName,
-		cleanFrom,
-		to,
-		subject,
-		inReplyTo,
-		rule.AutoReplyMessage,
-	)
+	var headers strings.Builder
+	headers.WriteString(fmt.Sprintf("From: %s <%s>\r\n", fromName, cleanFrom))
+	headers.WriteString(fmt.Sprintf("To: %s\r\n", to))
+	headers.WriteString(fmt.Sprintf("Subject: %s\r\n", subject))
+	if strings.TrimSpace(inReplyTo) != "" {
+		headers.WriteString(fmt.Sprintf("In-Reply-To: %s\r\n", inReplyTo))
+	}
+	headers.WriteString("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n")
+	headers.WriteString(body)
+	headers.WriteString("\r\n")
+	rawMsg := headers.String()
 
 	if cfg.UseTLS && cfg.Port == 465 {
 		conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: cfg.Host})

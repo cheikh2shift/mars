@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/mars-mail/mars/internal/config"
 	"github.com/mars-mail/mars/internal/mail"
 	"github.com/mars-mail/mars/internal/marc"
+	"github.com/mars-mail/mars/internal/mass"
 	"github.com/mars-mail/mars/internal/openrouter"
 	"github.com/mars-mail/mars/internal/store"
 )
@@ -35,6 +37,11 @@ const (
 	screenEditMARC
 	screenInspectMARC
 	screenSettings
+	screenMassPickCSV
+	screenMassColumns
+	screenMassPrompt
+	screenMassEditTemplate
+	screenMassReview
 )
 
 var (
@@ -80,6 +87,7 @@ type model struct {
 	lastEvent      mail.ProgressEvent
 	lastUID        uint32
 	totalReplies   int
+	totalMassSent  int
 	width          int
 
 	scanResult       *mail.ScanResult
@@ -94,8 +102,44 @@ type model struct {
 	sendBatch        []mail.PendingReply
 	sendCancel       context.CancelFunc
 
+	massDir           string
+	massEntries       []massFileEntry
+	massFileCursor    int
+	massFileScroll    int
+	massShowAll       bool
+	massErr           string
+	massCSV           *mass.CSVData
+	massEmailCol      int
+	massColSelected   map[int]bool
+	massColCursor     int
+	massColScroll     int
+	massPromptInput   textarea.Model
+	massGenerating    bool
+	massSubjectInput  textinput.Model
+	massBodyInput     textarea.Model
+	massTmplFocus     int
+	massItems         []mass.MassItem
+	massSkippedCount  int
+	massSelected      map[int]bool
+	massReviewPage    int
+	massReviewCursor  int
+	massPreviewOpen   bool
+	massSending       bool
+	massSendDone      bool
+	massSendErr       string
+	massSendBatch     []mass.MassItem
+	massSendCancel    context.CancelFunc
+	massLogs          []string
+
 	settingsInputs []textinput.Model
 	settingsFocus  int
+}
+
+type massFileEntry struct {
+	name  string
+	path  string
+	isDir bool
+	size  int64
 }
 
 type syncTickMsg struct {
@@ -103,6 +147,10 @@ type syncTickMsg struct {
 	open bool
 }
 type sendTickMsg struct {
+	ev   mail.ProgressEvent
+	open bool
+}
+type massTickMsg struct {
 	ev   mail.ProgressEvent
 	open bool
 }
@@ -118,6 +166,10 @@ type oauthCompleteMsg struct {
 type marcGeneratedMsg struct {
 	proposed *openrouter.GeneratedMARC
 	err      error
+}
+type massGeneratedMsg struct {
+	tmpl *openrouter.GeneratedMassTemplate
+	err  error
 }
 
 func buildSettingsInputs(cfg config.Config) []textinput.Model {
@@ -191,6 +243,24 @@ func NewModel(cfg config.Config, st *store.Store, debug bool) model {
 	replyIn.SetWidth(76)
 	replyIn.SetHeight(8)
 
+	massPromptIn := textarea.New()
+	massPromptIn.Placeholder = "Describe the email to send (e.g., 'Write a friendly follow-up to {{first_name}} at {{company}} inviting them to book a demo')..."
+	massPromptIn.CharLimit = 0
+	massPromptIn.ShowLineNumbers = false
+	massPromptIn.SetWidth(76)
+	massPromptIn.SetHeight(6)
+
+	massSubjIn := textinput.New()
+	massSubjIn.Placeholder = "Email subject template (supports {{column}} placeholders)"
+	massSubjIn.Width = 72
+
+	massBodyIn := textarea.New()
+	massBodyIn.Placeholder = "Edit the templated email body (use {{column}} placeholders from your selected CSV columns)..."
+	massBodyIn.CharLimit = 0
+	massBodyIn.ShowLineNumbers = false
+	massBodyIn.SetWidth(76)
+	massBodyIn.SetHeight(9)
+
 	startScreen := screenAuth
 	if cfg.OpenRouterAPIKey != "" && cfg.SelectedModel != "" {
 		startScreen = screenDashboard
@@ -205,26 +275,32 @@ func NewModel(cfg config.Config, st *store.Store, debug bool) model {
 	}
 	cur, _ := st.GetCursor(slug, string(cfg.Incoming.Protocol), cfg.Incoming.Host, cfg.Incoming.Mailbox)
 	replies, _ := st.CountReplies()
+	massCount, _ := st.CountMassEmails()
 
 	return model{
-		cfg:            cfg,
-		store:          st,
-		activeScreen:   startScreen,
-		authInput:      authIn,
-		modelSearch:    searchIn,
-		strategyInput:  stratIn,
-		keywordsInput:  kwIn,
-		subjectInput:   subjIn,
-		replyEditInput: replyIn,
-		editMatchMode:  "all",
-		marcs:          marcs,
-		progressBar:    progress.New(progress.WithSolidFill("#DC3C28")),
-		statusMsg:      "Ready",
-		debugMode:      debug,
-		lastUID:        cur.LastUID,
-		totalReplies:   replies,
-		width:          96,
-		settingsInputs: buildSettingsInputs(cfg),
+		cfg:              cfg,
+		store:            st,
+		activeScreen:     startScreen,
+		authInput:        authIn,
+		modelSearch:      searchIn,
+		strategyInput:    stratIn,
+		keywordsInput:    kwIn,
+		subjectInput:     subjIn,
+		replyEditInput:   replyIn,
+		editMatchMode:    "all",
+		marcs:            marcs,
+		progressBar:      progress.New(progress.WithSolidFill("#DC3C28")),
+		statusMsg:        "Ready",
+		debugMode:        debug,
+		lastUID:          cur.LastUID,
+		totalReplies:     replies,
+		totalMassSent:    massCount,
+		width:            96,
+		massEmailCol:     -1,
+		massPromptInput:  massPromptIn,
+		massSubjectInput: massSubjIn,
+		massBodyInput:    massBodyIn,
+		settingsInputs:   buildSettingsInputs(cfg),
 	}
 }
 
@@ -244,6 +320,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.keywordsInput.Width = max(36, msg.Width-14)
 		m.subjectInput.Width = max(36, msg.Width-14)
 		m.replyEditInput.SetWidth(max(40, msg.Width-12))
+		m.massPromptInput.SetWidth(max(40, msg.Width-12))
+		m.massSubjectInput.Width = max(36, msg.Width-14)
+		m.massBodyInput.SetWidth(max(40, msg.Width-12))
 
 	case modelsLoadedMsg:
 		m.models = msg.models
@@ -394,6 +473,60 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, waitForSendProgress(m.syncCh)
 
+	case massGeneratedMsg:
+		m.massGenerating = false
+		if msg.err != nil {
+			m.massErr = msg.err.Error()
+			m.statusMsg = "Mass template generation failed: " + msg.err.Error()
+			return m, nil
+		}
+		m.massErr = ""
+		m.massPromptInput.Blur()
+		m.massSubjectInput.Width = max(36, m.width-14)
+		m.massSubjectInput.SetValue(msg.tmpl.SubjectTemplate)
+		m.massBodyInput.SetWidth(max(40, m.width-12))
+		m.massBodyInput.SetValue(msg.tmpl.BodyTemplate)
+		m.activeScreen = screenMassEditTemplate
+		m.statusMsg = "Review & edit generated subject/body ([Tab] switch field, [Ctrl+S] build recipients)"
+		return m, m.setMassTemplateFocus(0)
+
+	case massTickMsg:
+		if !msg.open {
+			m.massSending = false
+			m.massSendDone = true
+			m.syncCh = nil
+			if m.massSendCancel != nil {
+				m.massSendCancel()
+				m.massSendCancel = nil
+			}
+			m.totalMassSent, _ = m.store.CountMassEmails()
+			return m, nil
+		}
+		m.lastEvent = msg.ev
+		if msg.ev.LogLine != "" {
+			m.appendMassLog(msg.ev.LogLine)
+		} else if !m.debugMode && msg.ev.Stage != "" && !strings.HasPrefix(msg.ev.Stage, "Waiting ") {
+			m.appendMassLog(fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), msg.ev.Stage))
+		}
+		if msg.ev.Err != nil {
+			m.massSendErr = msg.ev.Err.Error()
+		}
+		if msg.ev.Stage != "" {
+			m.statusMsg = msg.ev.Stage
+		}
+		m.totalMassSent, _ = m.store.CountMassEmails()
+		if msg.ev.Done {
+			m.massSending = false
+			m.massSendDone = true
+			m.syncCh = nil
+			if m.massSendCancel != nil {
+				m.massSendCancel()
+				m.massSendCancel = nil
+			}
+			return m, nil
+		}
+		return m, waitForMassProgress(m.syncCh)
+
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
@@ -534,6 +667,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if !m.syncing {
 					return m, m.startSync(true)
 				}
+			case "b":
+				m.openMassCSVWorkflow()
+				return m, nil
 			case "q":
 				return m, tea.Quit
 			}
@@ -827,6 +963,352 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			m.settingsInputs[m.settingsFocus], cmd = m.settingsInputs[m.settingsFocus].Update(msg)
 			return m, cmd
+
+		case screenMassPickCSV:
+			const listHeight = 12
+			switch msg.String() {
+			case "up", "k":
+				if m.massFileCursor > 0 {
+					m.massFileCursor--
+					if m.massFileCursor < m.massFileScroll {
+						m.massFileScroll = m.massFileCursor
+					}
+				}
+			case "down", "j":
+				if m.massFileCursor < len(m.massEntries)-1 {
+					m.massFileCursor++
+					if m.massFileCursor >= m.massFileScroll+listHeight {
+						m.massFileScroll = m.massFileCursor - listHeight + 1
+					}
+				}
+			case "pgup":
+				m.massFileCursor = max(0, m.massFileCursor-listHeight)
+				m.massFileScroll = max(0, m.massFileCursor)
+			case "pgdown":
+				if len(m.massEntries) > 0 {
+					m.massFileCursor = min(len(m.massEntries)-1, m.massFileCursor+listHeight)
+					if m.massFileCursor >= m.massFileScroll+listHeight {
+						m.massFileScroll = m.massFileCursor - listHeight + 1
+					}
+				}
+			case "backspace":
+				parent := filepath.Dir(m.massDir)
+				if parent != m.massDir {
+					m.massDir = parent
+					m.loadMassDir()
+				}
+			case "h", "~":
+				if home, err := os.UserHomeDir(); err == nil {
+					m.massDir = home
+					m.loadMassDir()
+				}
+			case ".":
+				if cwd, err := os.Getwd(); err == nil {
+					m.massDir = cwd
+					m.loadMassDir()
+				}
+			case "f":
+				m.massShowAll = !m.massShowAll
+				m.loadMassDir()
+			case "enter":
+				if len(m.massEntries) > 0 && m.massFileCursor < len(m.massEntries) {
+					entry := m.massEntries[m.massFileCursor]
+					if entry.isDir {
+						m.massDir = entry.path
+						m.loadMassDir()
+					} else {
+						data, err := mass.ParseCSVFile(entry.path)
+						if err != nil {
+							m.massErr = err.Error()
+							m.statusMsg = "Failed to load CSV: " + err.Error()
+							return m, nil
+						}
+						m.massCSV = data
+						m.massErr = ""
+						m.massEmailCol = data.SuggestedEmailCol
+						m.massColCursor = 0
+						m.massColScroll = 0
+						m.massColSelected = make(map[int]bool, len(data.Headers))
+						for i := range data.Headers {
+							m.massColSelected[i] = true
+						}
+						m.activeScreen = screenMassColumns
+						if m.massEmailCol >= 0 {
+							m.statusMsg = fmt.Sprintf("Loaded %s (%d rows) — mandatory Email column auto-detected: %s", filepath.Base(entry.path), len(data.Rows), data.Headers[m.massEmailCol])
+						} else {
+							m.statusMsg = fmt.Sprintf("Loaded %s (%d rows) — press [e] on the mandatory Email column", filepath.Base(entry.path), len(data.Rows))
+						}
+					}
+				}
+			case "esc", "q":
+				m.activeScreen = screenDashboard
+				m.statusMsg = "Returned to dashboard"
+			}
+			return m, nil
+
+		case screenMassColumns:
+			if m.massCSV == nil {
+				m.activeScreen = screenMassPickCSV
+				return m, nil
+			}
+			const colListHeight = 12
+			totalCols := len(m.massCSV.Headers)
+			switch msg.String() {
+			case "up", "k":
+				if m.massColCursor > 0 {
+					m.massColCursor--
+					if m.massColCursor < m.massColScroll {
+						m.massColScroll = m.massColCursor
+					}
+				}
+			case "down", "j":
+				if m.massColCursor < totalCols-1 {
+					m.massColCursor++
+					if m.massColCursor >= m.massColScroll+colListHeight {
+						m.massColScroll = m.massColCursor - colListHeight + 1
+					}
+				}
+			case "e", "m":
+				if totalCols > 0 {
+					m.massEmailCol = m.massColCursor
+					if m.massColSelected == nil {
+						m.massColSelected = make(map[int]bool)
+					}
+					m.massColSelected[m.massColCursor] = true
+					m.massErr = ""
+					m.statusMsg = fmt.Sprintf("Mandatory Email column set to %q (%d valid recipient emails)", m.massCSV.Headers[m.massEmailCol], mass.CountValidEmails(m.massCSV, m.massEmailCol))
+				}
+			case " ":
+				if totalCols > 0 {
+					if m.massColCursor == m.massEmailCol {
+						m.statusMsg = "Email column is mandatory and remains selected"
+						return m, nil
+					}
+					if m.massColSelected == nil {
+						m.massColSelected = make(map[int]bool)
+					}
+					m.massColSelected[m.massColCursor] = !m.massColSelected[m.massColCursor]
+					m.statusMsg = fmt.Sprintf("%d column(s) selected for template generation", len(m.selectedMassColumns()))
+				}
+			case "a":
+				if totalCols > 0 {
+					allNonEmailSelected := true
+					for i := 0; i < totalCols; i++ {
+						if i != m.massEmailCol && !m.massColSelected[i] {
+							allNonEmailSelected = false
+							break
+						}
+					}
+					target := !allNonEmailSelected
+					for i := 0; i < totalCols; i++ {
+						if i == m.massEmailCol {
+							m.massColSelected[i] = true
+						} else {
+							m.massColSelected[i] = target
+						}
+					}
+					m.statusMsg = fmt.Sprintf("%d column(s) selected for template generation", len(m.selectedMassColumns()))
+				}
+			case "enter":
+				if m.massEmailCol < 0 || m.massEmailCol >= totalCols {
+					m.massErr = "Select a mandatory Email column first by highlighting it and pressing [e]"
+					m.statusMsg = m.massErr
+					return m, nil
+				}
+				valid := mass.CountValidEmails(m.massCSV, m.massEmailCol)
+				if valid == 0 {
+					m.massErr = fmt.Sprintf("No valid email addresses found in column %q", m.massCSV.Headers[m.massEmailCol])
+					m.statusMsg = m.massErr
+					return m, nil
+				}
+				m.massErr = ""
+				m.massPromptInput.SetWidth(max(40, m.width-12))
+				m.activeScreen = screenMassPrompt
+				m.statusMsg = "Describe your mass email prompt, then press [Ctrl+S] to generate subject & template"
+				return m, m.massPromptInput.Focus()
+			case "esc":
+				m.activeScreen = screenMassPickCSV
+				m.massErr = ""
+				m.statusMsg = "Choose a CSV file"
+			}
+			return m, nil
+
+		case screenMassPrompt:
+			if m.massGenerating {
+				return m, nil
+			}
+			switch msg.String() {
+			case "esc":
+				m.massPromptInput.Blur()
+				m.massErr = ""
+				m.activeScreen = screenMassColumns
+				m.statusMsg = "Select mandatory email column and template columns"
+				return m, nil
+			case "ctrl+s":
+				prompt := strings.TrimSpace(m.massPromptInput.Value())
+				if prompt == "" {
+					m.massErr = "Enter a prompt describing the subject and email you want to generate"
+					m.statusMsg = m.massErr
+					return m, nil
+				}
+				if strings.TrimSpace(m.cfg.OpenRouterAPIKey) == "" || strings.TrimSpace(m.cfg.SelectedModel) == "" {
+					m.massErr = "Configure OpenRouter API key and model in Settings before generating"
+					m.statusMsg = m.massErr
+					return m, nil
+				}
+				cols := m.selectedMassColumns()
+				sampleRow := mass.SampleRowMap(m.massCSV, cols)
+				m.massGenerating = true
+				m.massErr = ""
+				m.statusMsg = "Generating subject and templated mass email via OpenRouter..."
+				return m, generateMassEmailCmd(m.cfg, prompt, cols, sampleRow)
+			}
+			var cmd tea.Cmd
+			m.massPromptInput, cmd = m.massPromptInput.Update(msg)
+			return m, cmd
+
+		case screenMassEditTemplate:
+			switch msg.String() {
+			case "tab":
+				return m, m.setMassTemplateFocus(m.massTmplFocus + 1)
+			case "shift+tab":
+				return m, m.setMassTemplateFocus(m.massTmplFocus - 1)
+			case "ctrl+s":
+				subjTmpl := strings.TrimSpace(m.massSubjectInput.Value())
+				bodyTmpl := strings.TrimSpace(m.massBodyInput.Value())
+				items, skipped, err := mass.BuildItems(m.massCSV, m.massEmailCol, m.selectedMassColumns(), subjTmpl, bodyTmpl)
+				if err != nil {
+					m.massErr = err.Error()
+					m.statusMsg = err.Error()
+					return m, nil
+				}
+				m.massErr = ""
+				m.massItems = items
+				m.massSkippedCount = skipped
+				m.massSelected = make(map[int]bool, len(items))
+				for _, it := range items {
+					m.massSelected[it.RowNumber] = true
+				}
+				m.massReviewPage = 0
+				m.massReviewCursor = 0
+				m.massPreviewOpen = false
+				m.massSending = false
+				m.massSendDone = false
+				m.massSendErr = ""
+				m.massLogs = nil
+				m.massSubjectInput.Blur()
+				m.massBodyInput.Blur()
+				m.activeScreen = screenMassReview
+				m.statusMsg = fmt.Sprintf("Prepared %d recipient(s). Review & press [Enter] to send (1–2m random delay)", len(items))
+				return m, nil
+			case "esc":
+				m.massSubjectInput.Blur()
+				m.massBodyInput.Blur()
+				m.massErr = ""
+				m.activeScreen = screenMassPrompt
+				m.statusMsg = "Edit campaign prompt ([Ctrl+S] to regenerate)"
+				return m, m.massPromptInput.Focus()
+			}
+			return m, m.updateFocusedMassTemplateInput(msg)
+
+		case screenMassReview:
+			if m.massSending {
+				if msg.String() == "esc" {
+					if m.massSendCancel != nil {
+						m.massSendCancel()
+					}
+					m.statusMsg = "Cancelling mass email campaign..."
+				}
+				return m, nil
+			}
+			if m.massSendDone {
+				switch msg.String() {
+				case "enter", "esc", "q":
+					m.massSendDone = false
+					m.massSendErr = ""
+					m.activeScreen = screenDashboard
+					m.statusMsg = "Returned to dashboard"
+					return m, nil
+				}
+				return m, nil
+			}
+			if m.massPreviewOpen {
+				switch msg.String() {
+				case "v", "esc", "enter":
+					m.massPreviewOpen = false
+				}
+				return m, nil
+			}
+			const perPage = 5
+			totalPages := max(1, (len(m.massItems)+perPage-1)/perPage)
+			if m.massReviewCursor >= len(m.massItems) && len(m.massItems) > 0 {
+				m.massReviewCursor = len(m.massItems) - 1
+			}
+			switch msg.String() {
+			case "up", "k":
+				if m.massReviewCursor > 0 {
+					m.massReviewCursor--
+					m.massReviewPage = m.massReviewCursor / perPage
+				}
+			case "down", "j":
+				if m.massReviewCursor < len(m.massItems)-1 {
+					m.massReviewCursor++
+					m.massReviewPage = m.massReviewCursor / perPage
+				}
+			case "left", "p", "pgup":
+				if m.massReviewPage > 0 {
+					m.massReviewPage--
+					m.massReviewCursor = m.massReviewPage * perPage
+				}
+			case "right", "n", "pgdown":
+				if m.massReviewPage < totalPages-1 {
+					m.massReviewPage++
+					m.massReviewCursor = m.massReviewPage * perPage
+				}
+			case " ":
+				if len(m.massItems) > 0 && m.massReviewCursor >= 0 && m.massReviewCursor < len(m.massItems) {
+					if m.massSelected == nil {
+						m.massSelected = make(map[int]bool)
+					}
+					rn := m.massItems[m.massReviewCursor].RowNumber
+					m.massSelected[rn] = !m.massSelected[rn]
+					m.statusMsg = fmt.Sprintf("%d of %d recipient(s) selected to send", len(m.selectedMassItems()), len(m.massItems))
+				}
+			case "a":
+				if len(m.massItems) > 0 {
+					if m.massSelected == nil {
+						m.massSelected = make(map[int]bool)
+					}
+					allSelected := len(m.selectedMassItems()) == len(m.massItems)
+					for _, it := range m.massItems {
+						m.massSelected[it.RowNumber] = !allSelected
+					}
+					m.statusMsg = fmt.Sprintf("%d of %d recipient(s) selected to send", len(m.selectedMassItems()), len(m.massItems))
+				}
+			case "v":
+				if len(m.massItems) > 0 {
+					m.massPreviewOpen = true
+				}
+			case "e", "backspace":
+				m.activeScreen = screenMassEditTemplate
+				m.statusMsg = "Editing subject & message templates ([Ctrl+S] update recipients)"
+				return m, m.setMassTemplateFocus(0)
+			case "enter":
+				selected := m.selectedMassItems()
+				if len(selected) == 0 {
+					m.statusMsg = "No recipients selected — press [Space] to toggle or [a] for all"
+					return m, nil
+				}
+				if strings.TrimSpace(m.cfg.SMTP.Host) == "" || strings.TrimSpace(m.cfg.SMTP.FromEmail) == "" {
+					m.statusMsg = "Configure SMTP settings before sending mass emails ([Esc] -> [s] Settings)"
+					return m, nil
+				}
+				return m, m.startSendMass(selected)
+			case "esc", "q":
+				m.activeScreen = screenDashboard
+				m.statusMsg = "Returned to dashboard (mass campaign not sent)"
+			}
+			return m, nil
 		}
 
 	default:
@@ -848,6 +1330,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.settingsFocus >= 0 && m.settingsFocus < len(m.settingsInputs) {
 				m.settingsInputs[m.settingsFocus], cmd = m.settingsInputs[m.settingsFocus].Update(msg)
 			}
+		case screenMassPrompt:
+			if !m.massGenerating {
+				m.massPromptInput, cmd = m.massPromptInput.Update(msg)
+			}
+		case screenMassEditTemplate:
+			cmd = m.updateFocusedMassTemplateInput(msg)
 		}
 		return m, cmd
 	}
@@ -1097,7 +1585,7 @@ func (m model) View() string {
 
 	header := lipgloss.NewStyle().Width(max(40, m.width)).Render(
 		titleStyle.Render("MARS · Mail Auto Reply Service") + "  " +
-			lipgloss.NewStyle().Foreground(mutedText).Render(fmt.Sprintf("Model: %s · Replies sent: %d", m.cfg.SelectedModel, m.totalReplies)),
+			lipgloss.NewStyle().Foreground(mutedText).Render(fmt.Sprintf("Model: %s · Replies sent: %d · Mass sent: %d", m.cfg.SelectedModel, m.totalReplies, m.totalMassSent)),
 	)
 
 	var body string
@@ -1174,7 +1662,7 @@ func (m model) View() string {
 			diagSection += "\n\n" + lipgloss.NewStyle().Foreground(amberText).Render("Diagnostic Log (--debug)") + "\n" + logBody
 		}
 		body = panel.Render(fmt.Sprintf(
-			"Active MARC Configurations (~/.mars/marcs · SQLite ~/.mars/mars.db)\n\n%s%s\n\n[↑/↓] Select  [Space] Toggle  [v] View .marc  [e] Edit  [d] Delete  [n] New MARC  [f] Fetch New (200)  [F] Full Resync  [s] Settings  [m] Model  [q] Quit",
+			"Active MARC Configurations (~/.mars/marcs · SQLite ~/.mars/mars.db)\n\n%s%s\n\n[↑/↓] Select  [Space] Toggle  [v] View .marc  [e] Edit  [d] Delete  [n] New MARC  [b] Bulk Email  [f] Fetch New (200)  [F] Full Resync  [s] Settings  [m] Model  [q] Quit",
 			strings.Join(rows, "\n"),
 			diagSection,
 		))
@@ -1377,6 +1865,277 @@ func (m model) View() string {
 			m.cfg.SelectedModel,
 			strings.Join(rows, "\n"),
 		))
+	case screenMassPickCSV:
+		const listHeight = 12
+		filterLabel := "CSV files & folders"
+		if m.massShowAll {
+			filterLabel = "All files & folders"
+		}
+		dirLine := lipgloss.NewStyle().Foreground(mutedText).Width(contentWidth).Render(
+			fmt.Sprintf("Directory: %s · Filter: %s ([f] toggle)", m.massDir, filterLabel),
+		)
+		start := m.massFileScroll
+		if start < 0 {
+			start = 0
+		}
+		end := min(len(m.massEntries), start+listHeight)
+		rowStyle := lipgloss.NewStyle().Width(contentWidth)
+		var entryLines []string
+		for i := start; i < end; i++ {
+			e := m.massEntries[i]
+			cursor := "  "
+			if i == m.massFileCursor {
+				cursor = "> "
+			}
+			if e.isDir {
+				entryLines = append(entryLines, rowStyle.Render(fmt.Sprintf("%s[DIR]  %s", cursor, e.name)))
+			} else {
+				entryLines = append(entryLines, rowStyle.Render(fmt.Sprintf("%s[CSV]  %s (%s)", cursor, e.name, formatFileSize(e.size))))
+			}
+		}
+		if len(entryLines) == 0 {
+			entryLines = append(entryLines, "  (no CSV files or subdirectories here — press [f] for all files or [Backspace] for parent)")
+		}
+		errBanner := ""
+		if m.massErr != "" {
+			errBanner = "\n\n" + lipgloss.NewStyle().Foreground(marsRed).Width(contentWidth).Render("CSV Error: "+m.massErr)
+		}
+		body = panel.Render(fmt.Sprintf(
+			"Mass Email Step 1/5 · Pick CSV File on Disk\n\n%s\n\n%s%s\n\n[↑/↓] Move  [Enter] Open/Select  [Backspace] Parent Dir  [h] Home  [.] CWD  [f] All/CSV  [Esc] Back",
+			dirLine,
+			strings.Join(entryLines, "\n"),
+			errBanner,
+		))
+	case screenMassColumns:
+		if m.massCSV != nil {
+			const colListHeight = 12
+			emailBadge := lipgloss.NewStyle().Foreground(amberText).Render("NOT SET (press [e] on the email column)")
+			if m.massEmailCol >= 0 && m.massEmailCol < len(m.massCSV.Headers) {
+				validCount := mass.CountValidEmails(m.massCSV, m.massEmailCol)
+				emailBadge = lipgloss.NewStyle().Foreground(greenText).Render(
+					fmt.Sprintf("%s (%d valid emails)", m.massCSV.Headers[m.massEmailCol], validCount),
+				)
+			}
+			meta := lipgloss.NewStyle().Width(contentWidth).Render(fmt.Sprintf(
+				"File: %s · Rows: %d · Mandatory Email Column: %s",
+				filepath.Base(m.massCSV.FilePath),
+				len(m.massCSV.Rows),
+				emailBadge,
+			))
+			start := m.massColScroll
+			end := min(len(m.massCSV.Headers), start+colListHeight)
+			rowStyle := lipgloss.NewStyle().Width(contentWidth)
+			var colRows []string
+			for i := start; i < end; i++ {
+				h := m.massCSV.Headers[i]
+				cursor := "  "
+				if i == m.massColCursor {
+					cursor = "> "
+				}
+				check := "[ ]"
+				if m.massColSelected[i] {
+					check = "[x]"
+				}
+				tag := "       "
+				if i == m.massEmailCol {
+					tag = "[EMAIL*]"
+				}
+				sample := ""
+				if len(m.massCSV.Rows) > 0 && i < len(m.massCSV.Rows[0]) {
+					sample = cleanAndClip(m.massCSV.Rows[0][i], max(20, contentWidth-36))
+				}
+				colRows = append(colRows, rowStyle.Render(fmt.Sprintf("%s%s %s %s  (e.g. %s)", cursor, check, tag, h, sample)))
+			}
+			errBanner := ""
+			if m.massErr != "" {
+				errBanner = "\n\n" + lipgloss.NewStyle().Foreground(marsRed).Width(contentWidth).Render("Validation Error: "+m.massErr)
+			}
+			body = panel.Render(fmt.Sprintf(
+				"Mass Email Step 2/5 · Specify Columns & Mandatory Email\n\n%s\n\n%s%s\n\n[↑/↓] Move  [e] Set Mandatory Email  [Space] Toggle Column  [a] All/None  [Enter] Next  [Esc] Back",
+				meta,
+				strings.Join(colRows, "\n"),
+				errBanner,
+			))
+		}
+	case screenMassPrompt:
+		cols := m.selectedMassColumns()
+		placeholders := make([]string, len(cols))
+		for i, c := range cols {
+			placeholders[i] = "{{" + c + "}}"
+		}
+		emailColName := "(unset)"
+		if m.massCSV != nil && m.massEmailCol >= 0 && m.massEmailCol < len(m.massCSV.Headers) {
+			emailColName = m.massCSV.Headers[m.massEmailCol]
+		}
+		colInfo := lipgloss.NewStyle().Foreground(mutedText).Width(contentWidth).Render(
+			fmt.Sprintf("Mandatory Email: %s\nAvailable Placeholders: %s", emailColName, strings.Join(placeholders, ", ")),
+		)
+		if m.massGenerating {
+			body = panel.Render(fmt.Sprintf(
+				"Mass Email Step 3/5 · Generating Subject & Template\n\n%s\n\nGenerating subject line and templated message via OpenRouter (%s)...\nPlease wait.",
+				colInfo,
+				m.cfg.SelectedModel,
+			))
+		} else {
+			errBanner := ""
+			if m.massErr != "" {
+				errBanner = "\n\n" + lipgloss.NewStyle().Foreground(marsRed).Width(contentWidth).Render("Error: "+m.massErr)
+			}
+			body = panel.Render(fmt.Sprintf(
+				"Mass Email Step 3/5 · Campaign Prompt (Multi-line text wrapping)\n\n%s\n\n%s%s\n\n[Ctrl+S] Generate Subject & Template  [Esc] Back to Columns",
+				colInfo,
+				m.massPromptInput.View(),
+				errBanner,
+			))
+		}
+	case screenMassEditTemplate:
+		subjPrefix, bodyPrefix := "  ", "  "
+		if m.massTmplFocus == 0 {
+			subjPrefix = "> "
+		} else {
+			bodyPrefix = "> "
+		}
+		cols := m.selectedMassColumns()
+		placeholders := make([]string, len(cols))
+		for i, c := range cols {
+			placeholders[i] = "{{" + c + "}}"
+		}
+		previewBlock := "(no CSV sample row)"
+		if m.massCSV != nil && len(m.massCSV.Rows) > 0 {
+			pSubj := mass.RenderTemplate(m.massSubjectInput.Value(), m.massCSV.Headers, m.massCSV.Rows[0], cols)
+			pBody := mass.RenderTemplate(m.massBodyInput.Value(), m.massCSV.Headers, m.massCSV.Rows[0], cols)
+			previewBlock = lipgloss.NewStyle().Foreground(mutedText).Width(contentWidth).Render(
+				fmt.Sprintf("Row 1 Preview Subject: %s\nRow 1 Preview Body:\n%s", cleanAndClip(pSubj, max(30, contentWidth-24)), strings.TrimSpace(pBody)),
+			)
+		}
+		errBanner := ""
+		if m.massErr != "" {
+			errBanner = "\n\n" + lipgloss.NewStyle().Foreground(marsRed).Width(contentWidth).Render("Template Error: "+m.massErr)
+		}
+		body = panel.Render(fmt.Sprintf(
+			"Mass Email Step 4/5 · Review & Edit Subject / Message Template\n\nPlaceholders: %s\n\n%sSubject Template:\n%s\n\n%sMessage Body Template (wraps automatically):\n%s\n\n%s%s\n\n[Tab] Switch Subject/Body  [Ctrl+S] Build & Review Recipients  [Esc] Back to Prompt",
+			lipgloss.NewStyle().Foreground(mutedText).Width(contentWidth).Render(strings.Join(placeholders, ", ")),
+			subjPrefix,
+			m.massSubjectInput.View(),
+			bodyPrefix,
+			m.massBodyInput.View(),
+			previewBlock,
+			errBanner,
+		))
+	case screenMassReview:
+		const perPage = 5
+		selectedCount := len(m.selectedMassItems())
+		headerInfo := lipgloss.NewStyle().Width(contentWidth).Render(fmt.Sprintf(
+			"Recipients: %d · Selected: %d · Skipped (invalid/dup): %d · Delay: 1m–2m random",
+			len(m.massItems),
+			selectedCount,
+			m.massSkippedCount,
+		))
+		if m.massSending {
+			logsView := "(initializing mass campaign dispatch...)"
+			if len(m.massLogs) > 0 {
+				recent := m.massLogs
+				if len(recent) > 8 {
+					recent = recent[len(recent)-8:]
+				}
+				var wrapped []string
+				logStyle := lipgloss.NewStyle().Foreground(mutedText).Width(contentWidth)
+				for _, l := range recent {
+					wrapped = append(wrapped, logStyle.Render(l))
+				}
+				logsView = strings.Join(wrapped, "\n")
+			}
+			progressInfo := lipgloss.NewStyle().Foreground(amberText).Width(contentWidth).Render(
+				fmt.Sprintf("Sending %d email(s) sequentially with a random 1–2 minute interval between emails...\n\n%s",
+					len(m.massSendBatch),
+					m.statusMsg,
+				),
+			)
+			body = panel.Render(fmt.Sprintf(
+				"Mass Email Step 5/5 · Sending Progress\n\n%s\n\n%s\n\n%s\n\n[Esc] Abort Campaign",
+				headerInfo,
+				progressInfo,
+				logsView,
+			))
+		} else if m.massSendDone {
+			resultStyle := lipgloss.NewStyle().Foreground(greenText).Width(contentWidth)
+			resultText := m.statusMsg
+			if m.massSendErr != "" {
+				resultStyle = lipgloss.NewStyle().Foreground(marsRed).Width(contentWidth)
+				resultText = "Completed with error: " + m.massSendErr
+			}
+			logsView := ""
+			if len(m.massLogs) > 0 {
+				recent := m.massLogs
+				if len(recent) > 8 {
+					recent = recent[len(recent)-8:]
+				}
+				var wrapped []string
+				logStyle := lipgloss.NewStyle().Foreground(mutedText).Width(contentWidth)
+				for _, l := range recent {
+					wrapped = append(wrapped, logStyle.Render(l))
+				}
+				logsView = "\n\n" + strings.Join(wrapped, "\n")
+			}
+			body = panel.Render(fmt.Sprintf(
+				"Mass Email Campaign Complete\n\n%s\n\n%s%s\n\n[Enter/Esc] Return to Dashboard",
+				headerInfo,
+				resultStyle.Render(resultText),
+				logsView,
+			))
+		} else if m.massPreviewOpen && len(m.massItems) > 0 && m.massReviewCursor < len(m.massItems) {
+			it := m.massItems[m.massReviewCursor]
+			previewStyle := lipgloss.NewStyle().Width(contentWidth)
+			body = panel.Render(fmt.Sprintf(
+				"Rendered Email Preview (CSV Row %d)\n\n%s\n%s\n\n%s\n\n[v / Esc / Enter] Close Preview",
+				it.RowNumber,
+				previewStyle.Render("To: "+it.Email),
+				previewStyle.Render("Subject: "+it.Subject),
+				previewStyle.Render(it.Body),
+			))
+		} else {
+			totalPages := max(1, (len(m.massItems)+perPage-1)/perPage)
+			pageIdx := m.massReviewPage
+			if pageIdx >= totalPages {
+				pageIdx = totalPages - 1
+			}
+			if pageIdx < 0 {
+				pageIdx = 0
+			}
+			start := pageIdx * perPage
+			end := min(len(m.massItems), start+perPage)
+			rowStyle := lipgloss.NewStyle().Width(contentWidth)
+			var msgRows []string
+			for i := start; i < end; i++ {
+				it := m.massItems[i]
+				cursor := "  "
+				if i == m.massReviewCursor {
+					cursor = "> "
+				}
+				check := "[ ]"
+				if m.massSelected[it.RowNumber] {
+					check = "[x]"
+				}
+				emailClean := cleanAndClip(it.Email, max(24, contentWidth-18))
+				subjClean := cleanAndClip(it.Subject, max(30, contentWidth-18))
+				bodyClip := cleanAndClip(it.Body, max(36, contentWidth-18))
+				entry := fmt.Sprintf("%s%s Row %d · To: %s\n         Subject: %s\n         Preview: %s", cursor, check, it.RowNumber, emailClean, subjClean, bodyClip)
+				msgRows = append(msgRows, rowStyle.Render(entry))
+			}
+			if len(msgRows) == 0 {
+				msgRows = append(msgRows, "No valid recipient rows.")
+			}
+			pageLine := fmt.Sprintf("Page %d/%d · Showing %d-%d of %d (5 per page)", pageIdx+1, totalPages, start+1, end, len(m.massItems))
+			if len(m.massItems) == 0 {
+				pageLine = "Page 1/1 · 0 recipients"
+			}
+			body = panel.Render(fmt.Sprintf(
+				"Mass Email Step 5/5 · Review Rendered Emails & Press [Enter] to Send\n\n%s\n%s\n\n%s\n\n[↑/↓] Move  [Space] Toggle  [a] All/None  [v] Full Preview  [←/→ or p/n] Page  [e] Edit Template  [Enter] Start Sending  [Esc] Back",
+				headerInfo,
+				lipgloss.NewStyle().Foreground(mutedText).Render(pageLine),
+				strings.Join(msgRows, "\n\n"),
+			))
+		}
 	}
 
 	bar := statusBar.Width(m.width).Render(fmt.Sprintf(
@@ -1459,6 +2218,205 @@ func waitForSendProgress(ch <-chan mail.ProgressEvent) tea.Cmd {
 		ev, ok := <-ch
 		return sendTickMsg{ev: ev, open: ok}
 	}
+}
+
+func generateMassEmailCmd(cfg config.Config, prompt string, selectedCols []string, sampleRow map[string]string) tea.Cmd {
+	return func() tea.Msg {
+		c := openrouter.NewClient(cfg.OpenRouterAPIKey)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		tmpl, err := c.GenerateMassEmail(ctx, cfg.SelectedModel, prompt, selectedCols, sampleRow)
+		return massGeneratedMsg{tmpl: tmpl, err: err}
+	}
+}
+
+func waitForMassProgress(ch <-chan mail.ProgressEvent) tea.Cmd {
+	return func() tea.Msg {
+		ev, ok := <-ch
+		return massTickMsg{ev: ev, open: ok}
+	}
+}
+
+func (m *model) openMassCSVWorkflow() {
+	m.massCSV = nil
+	m.massErr = ""
+	m.massGenerating = false
+	m.massPreviewOpen = false
+	m.massSending = false
+	m.massSendDone = false
+	m.massSendErr = ""
+	m.massLogs = nil
+	if m.massDir == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			m.massDir = cwd
+		} else if home, err := os.UserHomeDir(); err == nil {
+			m.massDir = home
+		} else {
+			m.massDir = "."
+		}
+	}
+	m.loadMassDir()
+	m.activeScreen = screenMassPickCSV
+	m.statusMsg = "Select a CSV file on disk ([Enter] open/pick, [f] toggle all/CSV)"
+}
+
+func (m *model) loadMassDir() {
+	entries, err := os.ReadDir(m.massDir)
+	if err != nil {
+		m.massEntries = nil
+		m.massFileCursor = 0
+		m.massFileScroll = 0
+		m.massErr = err.Error()
+		return
+	}
+	m.massErr = ""
+	var dirs []massFileEntry
+	var files []massFileEntry
+	for _, de := range entries {
+		name := de.Name()
+		if !m.massShowAll && strings.HasPrefix(name, ".") {
+			continue
+		}
+		fullPath := filepath.Join(m.massDir, name)
+		isDir := de.IsDir()
+		if !isDir && de.Type()&os.ModeSymlink != 0 {
+			if info, statErr := os.Stat(fullPath); statErr == nil {
+				isDir = info.IsDir()
+			}
+		}
+		if isDir {
+			dirs = append(dirs, massFileEntry{name: name, path: fullPath, isDir: true})
+			continue
+		}
+		if !m.massShowAll && !strings.EqualFold(filepath.Ext(name), ".csv") {
+			continue
+		}
+		var sz int64
+		if info, infoErr := de.Info(); infoErr == nil {
+			sz = info.Size()
+		}
+		files = append(files, massFileEntry{name: name, path: fullPath, isDir: false, size: sz})
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		return strings.ToLower(dirs[i].name) < strings.ToLower(dirs[j].name)
+	})
+	sort.Slice(files, func(i, j int) bool {
+		return strings.ToLower(files[i].name) < strings.ToLower(files[j].name)
+	})
+	var list []massFileEntry
+	parent := filepath.Dir(m.massDir)
+	if parent != m.massDir {
+		list = append(list, massFileEntry{name: "..", path: parent, isDir: true})
+	}
+	list = append(list, dirs...)
+	list = append(list, files...)
+	m.massEntries = list
+	m.massFileCursor = 0
+	m.massFileScroll = 0
+}
+
+func (m *model) selectedMassColumns() []string {
+	if m.massCSV == nil {
+		return nil
+	}
+	var out []string
+	for i, h := range m.massCSV.Headers {
+		if i == m.massEmailCol || m.massColSelected[i] {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func (m *model) setMassTemplateFocus(next int) tea.Cmd {
+	m.massTmplFocus = ((next % 2) + 2) % 2
+	m.massSubjectInput.Blur()
+	m.massBodyInput.Blur()
+	if m.massTmplFocus == 0 {
+		return m.massSubjectInput.Focus()
+	}
+	return m.massBodyInput.Focus()
+}
+
+func (m *model) updateFocusedMassTemplateInput(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	if m.massTmplFocus == 0 {
+		m.massSubjectInput, cmd = m.massSubjectInput.Update(msg)
+	} else {
+		m.massBodyInput, cmd = m.massBodyInput.Update(msg)
+	}
+	return cmd
+}
+
+func (m *model) selectedMassItems() []mass.MassItem {
+	var out []mass.MassItem
+	for _, it := range m.massItems {
+		if m.massSelected[it.RowNumber] {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func (m *model) startSendMass(items []mass.MassItem) tea.Cmd {
+	batch := make([]mass.MassItem, len(items))
+	copy(batch, items)
+	m.massSendBatch = batch
+	m.massSending = true
+	m.massSendDone = false
+	m.massSendErr = ""
+	m.massLogs = nil
+	ch := make(chan mail.ProgressEvent, 256)
+	m.syncCh = ch
+	dbg := m.debugMode
+	smtpCfg := m.cfg.SMTP
+	stRef := m.store
+	csvPath := ""
+	if m.massCSV != nil {
+		csvPath = m.massCSV.FilePath
+	}
+	timeout := max(30*time.Minute, time.Duration(len(batch)+1)*3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	m.massSendCancel = cancel
+	m.statusMsg = fmt.Sprintf("Starting sequential mass campaign for %d email(s) (1–2m random delay)...", len(batch))
+	go func() {
+		defer cancel()
+		defer close(ch)
+		_ = mass.SendCampaign(ctx, smtpCfg, stRef, csvPath, batch, ch, mass.MassSendOptions{
+			Debug:    dbg,
+			MinDelay: mass.MinMassDelay,
+			MaxDelay: mass.MaxMassDelay,
+			LogFunc: func(line string) {
+				if dbg {
+					appendDebugLog(line)
+				}
+			},
+		})
+	}()
+	return waitForMassProgress(ch)
+}
+
+func (m *model) appendMassLog(line string) {
+	if line == "" {
+		return
+	}
+	if len(m.massLogs) > 0 && m.massLogs[len(m.massLogs)-1] == line {
+		return
+	}
+	m.massLogs = append(m.massLogs, line)
+	if len(m.massLogs) > 200 {
+		m.massLogs = m.massLogs[len(m.massLogs)-200:]
+	}
+}
+
+func formatFileSize(sz int64) string {
+	if sz < 1024 {
+		return fmt.Sprintf("%d B", sz)
+	}
+	if sz < 1024*1024 {
+		return fmt.Sprintf("%.1f KB", float64(sz)/1024.0)
+	}
+	return fmt.Sprintf("%.1f MB", float64(sz)/(1024.0*1024.0))
 }
 
 func cleanAndClip(s string, maxRunes int) string {

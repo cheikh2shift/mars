@@ -182,3 +182,47 @@ func TestGenerateMARC_BothEndpoints429SurfacesDetails(t *testing.T) {
 		t.Fatalf("expected detailed 429 error, got: %s", msg)
 	}
 }
+
+func TestGenerateMassEmail_ResponsesAndFallback(t *testing.T) {
+	var responsesHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/responses":
+			responsesHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"output": [{
+					"type": "function_call",
+					"call_id": "call_mass_1",
+					"name": "generate_mass_email",
+					"arguments": "{\"subject_template\":\"Hello {{first_name}} from {{company}}\",\"body_template\":\"Hi {{first_name}}, wanted to reach out regarding {{company}}.\"}"
+				}]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient("test-key")
+	client.BaseURL = srv.URL
+	client.RetryBaseDelay = 5 * time.Millisecond
+
+	got, err := client.GenerateMassEmail(
+		context.Background(),
+		"openai/gpt-4o-mini",
+		"Invite leads to a demo",
+		[]string{"first_name", "company"},
+		map[string]string{"first_name": "Alice", "company": "Acme"},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(got.SubjectTemplate, "{{first_name}}") || !strings.Contains(got.BodyTemplate, "{{company}}") {
+		t.Fatalf("expected column placeholders in templates, got subject=%q body=%q", got.SubjectTemplate, got.BodyTemplate)
+	}
+	if responsesHits.Load() != 1 {
+		t.Fatalf("expected 1 responses hit, got %d", responsesHits.Load())
+	}
+}

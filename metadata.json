@@ -1,0 +1,6 @@
+{
+  "name": "MARS — Mail Auto Reply Service",
+  "description": "Open-source Go TUI/CLI and mission-control dashboard for AI-generated Mail Auto Reply Configurations (MARC) via OpenRouter OAuth2, SQLite indexing, and IMAP/POP3/SMTP incremental sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
