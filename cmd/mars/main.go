@@ -261,6 +261,7 @@ func main() {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			marcs, _ := st.ListMARCs()
 			replies, _ := st.CountReplies()
+			massSent, _ := st.CountMassEmails()
 			fmt.Printf("Model       : %s\n", cfg.SelectedModel)
 			fmt.Printf("Incoming    : %s %s:%d (%s)\n", strings.ToUpper(string(cfg.Incoming.Protocol)), cfg.Incoming.Host, cfg.Incoming.Port, cfg.Incoming.Mailbox)
 			fmt.Printf("SMTP        : %s:%d\n", cfg.SMTP.Host, cfg.SMTP.Port)
@@ -270,6 +271,7 @@ func main() {
 				fmt.Printf("  - %-22s : Last UID #%d (enabled=%v)\n", m.Slug, cur.LastUID, m.Enabled)
 			}
 			fmt.Printf("Replies Sent: %d total\n", replies)
+			fmt.Printf("Mass Sent   : %d total\n", massSent)
 			return nil
 		},
 	}

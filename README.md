@@ -36,7 +36,8 @@ Once active, MARS polls your inbox incrementally via **IMAP** or **POP3**, track
   - `~/.mars/mars.db` — SQLite database indexing all MARC files, **per-MARC** `last_uid` / `uid_validity` cursors, and reply deduplication logs.
   - `~/.mars/cache.db` — Separate SQLite message cache storing fetched emails locally for instant offline rule evaluation and zero redundant mailbox re-downloads.
 - **Incremental Sync & Exponential Backoff**: Tracks `last_uid` / `UIDL` per mailbox so subsequent runs only inspect new mail, with configurable `max_retries`, `initial_backoff_ms`, `max_backoff_ms`, and multiplier.
-- **TUI Progress Status Bar & CLI Mode**: Visual progress bar at the bottom of the TUI during mail fetches, plus full CLI subcommands for cron jobs and servers.
+- **CSV Mass Email Campaigns**: Visual disk CSV picker, mandatory email & column selection, OpenRouter prompt-to-template (`{{column}}`) generation, 5-per-page recipient review, and sequential sending with random 1–2 minute anti-spam intervals.
+- **TUI Progress Status Bar & CLI Mode**: Visual progress bar at the bottom of the TUI during mail fetches and sends, plus full CLI subcommands for cron jobs and servers.
 
 ## Installation & Usage
 
@@ -115,9 +116,10 @@ internal/
   config/config.go             ~/.mars/config.json & retry policy management
   mail/fetcher.go              Incremental IMAP/POP3 fetcher, SMTP sender, exponential backoff
   marc/marc.go                 .marc YAML reader/writer & keyword matcher
-  openrouter/client.go         Model catalog listing & tool-called MARC generation
-  store/sqlite.go              Pure-Go modernc.org/sqlite ~/.mars/mars.db index & cursors
-  tui/app.go                   Bubble Tea TUI screens & bottom fetch progress bar
+  mass/mass.go                 CSV parsing, template rendering, and 1-2m random interval mass dispatch
+  openrouter/client.go         Model catalog listing & tool-called MARC/mass-template generation
+  store/sqlite.go              Pure-Go modernc.org/sqlite ~/.mars/mars.db index, cursors & logs
+  tui/app.go                   Bubble Tea TUI screens & bottom fetch/send progress bar
 ```
 
 ## License

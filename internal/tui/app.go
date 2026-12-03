@@ -1375,6 +1375,7 @@ func (m *model) startSync(fullResync bool) tea.Cmd {
 	m.syncErr = ""
 	m.syncLogs = nil
 	m.scanResult = nil
+	m.lastEvent = mail.ProgressEvent{}
 	ch := make(chan mail.ProgressEvent, 256)
 	m.syncCh = ch
 	dbg := m.debugMode
@@ -1416,6 +1417,7 @@ func (m *model) startSendReplies(items []mail.PendingReply) tea.Cmd {
 	m.sendingReplies = true
 	m.sendDone = false
 	m.sendErr = ""
+	m.lastEvent = mail.ProgressEvent{}
 	ch := make(chan mail.ProgressEvent, 256)
 	m.syncCh = ch
 	dbg := m.debugMode
@@ -2366,6 +2368,7 @@ func (m *model) startSendMass(items []mass.MassItem) tea.Cmd {
 	m.massSendDone = false
 	m.massSendErr = ""
 	m.massLogs = nil
+	m.lastEvent = mail.ProgressEvent{}
 	ch := make(chan mail.ProgressEvent, 256)
 	m.syncCh = ch
 	dbg := m.debugMode
